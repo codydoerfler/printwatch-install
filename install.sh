@@ -17,6 +17,9 @@ INSTALL_DIR="${PRINTWATCH_DIR:-$HOME/printwatch-server}"
 PORT="${PRINTWATCH_PORT:-3001}"
 SERVICE_NAME="com.printwatch.server"   # macOS LaunchAgent label
 UNIT_NAME="printwatch"                  # systemd unit name
+UPDATE_SERVICE="com.printwatch.update" # macOS auto-update LaunchAgent label
+AUTOUPDATE="${PRINTWATCH_AUTOUPDATE:-1}"  # nightly self-update; set 0 to disable
+UPDATE_URL="https://raw.githubusercontent.com/${REPO}/main/update.sh"
 
 say()  { printf '\033[1;36m▸\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m✓\033[0m %s\n' "$*"; }
@@ -138,6 +141,71 @@ case "$OS" in
   Linux)  if command -v systemctl >/dev/null 2>&1; then start_systemd; else start_fallback; fi ;;
   *)      start_fallback ;;
 esac
+
+# --- nightly auto-update (opt-out with PRINTWATCH_AUTOUPDATE=0) ------------
+install_update_macos() {
+  local plist="$HOME/Library/LaunchAgents/${UPDATE_SERVICE}.plist"
+  cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>${UPDATE_SERVICE}</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>${INSTALL_DIR}/update.sh</string></array>
+  <key>EnvironmentVariables</key><dict>
+    <key>PRINTWATCH_DIR</key><string>${INSTALL_DIR}</string>
+    <key>PRINTWATCH_SERVICE</key><string>${SERVICE_NAME}</string>
+  </dict>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>30</integer></dict>
+  <key>StandardOutPath</key><string>${INSTALL_DIR}/update.log</string>
+  <key>StandardErrorPath</key><string>${INSTALL_DIR}/update.log</string>
+</dict></plist>
+EOF
+  launchctl bootout "gui/$(id -u)/${UPDATE_SERVICE}" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$plist" 2>/dev/null || true
+  ok "Nightly auto-update enabled (4:30am)."
+}
+
+install_update_systemd() {
+  sudo tee "/etc/systemd/system/${UNIT_NAME}-update.service" >/dev/null <<EOF
+[Unit]
+Description=PrintWatch server auto-update
+
+[Service]
+Type=oneshot
+User=$(id -un)
+Environment=PRINTWATCH_DIR=${INSTALL_DIR}
+Environment=PRINTWATCH_UNIT=${UNIT_NAME}
+ExecStart=/bin/bash ${INSTALL_DIR}/update.sh
+EOF
+  sudo tee "/etc/systemd/system/${UNIT_NAME}-update.timer" >/dev/null <<EOF
+[Unit]
+Description=Run PrintWatch server auto-update daily
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now "${UNIT_NAME}-update.timer" >/dev/null 2>&1 || true
+  ok "Nightly auto-update enabled (systemd timer, 4:30am)."
+}
+
+if [ "$AUTOUPDATE" = "1" ]; then
+  if curl -fsSL "$UPDATE_URL" -o "$INSTALL_DIR/update.sh" 2>/dev/null; then
+    chmod +x "$INSTALL_DIR/update.sh"
+    case "$OS" in
+      Darwin) install_update_macos ;;
+      Linux)  command -v systemctl >/dev/null 2>&1 && install_update_systemd \
+                || warn "No systemd — skipping auto-update timer." ;;
+    esac
+  else
+    warn "Couldn't fetch the updater; skipping auto-update setup."
+  fi
+fi
 
 # --- wait for it to answer ------------------------------------------------
 say "Waiting for the server to come up…"
